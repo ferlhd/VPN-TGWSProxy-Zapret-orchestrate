@@ -241,6 +241,16 @@ def test_rebuild_retries_when_ctrl_lock_is_busy(rebuild):
     assert "suspend" not in text, "fail-open при занятом локе — причина инцидента"
 
 
+def test_rebuild_uses_lowest_metric_default_route(rebuild, monkeypatch):
+    """Два линка подняты: порядок вывода `ip route show default` — не порядок
+    приоритета. WAN обязан совпасть с выбором ядра (меньшая метрика)."""
+    eth = PHYSICAL.replace("wlan0", "eth0").replace("metric 600", "metric 20100")
+    monkeypatch.setenv("AUDIT_ROUTES", "\n".join([eth, PHYSICAL]))
+    tmp_path, run = rebuild
+    run()
+    assert (tmp_path / "omavpn-net.wan").read_text().strip() == "wlan0"
+
+
 def test_rebuild_retries_when_tunnel_has_no_traffic_yet(rebuild, monkeypatch):
     """Смена WAN: sing-box ещё не привязался к новой сети — это не «VPN мёртв»."""
     monkeypatch.setenv("AUDIT_RESTART_FAIL", "traffic")

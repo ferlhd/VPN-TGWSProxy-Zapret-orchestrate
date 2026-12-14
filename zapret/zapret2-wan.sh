@@ -93,16 +93,20 @@ zapret2_physical() { # $1 — имя интерфейса
 }
 
 # Строки default route → "dev via table", без linkdown.
+# Порядок — по метрике, а не по порядку FIB: при двух поднятых линках (Wi-Fi и
+# Ethernet в одной подсети) `ip route show` может перечислить не тот, через
+# который ядро реально отправляет трафик.
 zapret2_default_rows() { # family
   ip "-$1" route show table all 2>/dev/null | awk '$1=="default" {
-    d=v=""; t="254";
+    d=v=""; t="254"; m=0;
     for (i=1; i<NF; i++) {
       if ($i=="dev") d=$(i+1);
       if ($i=="via") v=$(i+1);
       if ($i=="table") t=$(i+1);
+      if ($i=="metric") m=$(i+1);
     }
-    if (d!="" && $0 !~ / linkdown( |$)/) print d, (v=="" ? "-" : v), t
-  }'
+    if (d!="" && $0 !~ / linkdown( |$)/) print m, d, (v=="" ? "-" : v), t
+  }' | sort -n -k1,1 -s | cut -d' ' -f2-
 }
 
 # Таблицы, на которые действительно ссылается RPDB: default-маршрут в

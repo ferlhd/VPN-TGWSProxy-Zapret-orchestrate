@@ -430,3 +430,33 @@ def test_physical_rejects_tunnels_and_containers(tmp_path):
         assert not _physical(sysfs, dev), f"{dev} не должен считаться WAN"
     # Мусор вместо имени не должен превращаться в путь.
     assert not _physical(sysfs, "../etc")
+
+
+def test_wan_picks_lowest_metric_even_if_listed_second(tmp_path):
+    """Два линка подняты: `ip route show` может перечислить не тот, через
+    который ядро реально отправляет трафик. WAN — маршрут с меньшей метрикой."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    _stub(bindir, "ip", """
+case "$*" in
+  "-4 route show table all")
+    echo 'default via 192.0.2.1 dev eth0 proto dhcp src 192.0.2.20 metric 20100'
+    echo 'default via 192.0.2.1 dev wlan0 proto dhcp src 192.0.2.10 metric 600'
+    ;;
+  "-4 -o addr show dev eth0 scope global up") echo "2: eth0 inet 192.0.2.20/24 scope global" ;;
+  "-4 -o addr show dev wlan0 scope global up") echo "3: wlan0 inet 192.0.2.10/24 scope global" ;;
+  "rule show") echo "32766:	from all lookup main" ;;
+  *) exit 1 ;;
+esac
+""")
+    sysfs = tmp_path / "net"
+    for dev in ("eth0", "wlan0"):
+        (sysfs / dev / "device").mkdir(parents=True)
+    done = subprocess.run(
+        [BASH, "-c",
+         f'. "{WAN_SH}"; ZAPRET2_SYSFS="{sysfs}"; PATH="{bindir}:$PATH"; '
+         'zapret2_wan && printf "%s" "$WAN"'],
+        capture_output=True, text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == "wlan0", done.stdout
