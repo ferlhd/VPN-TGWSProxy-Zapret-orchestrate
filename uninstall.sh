@@ -164,6 +164,7 @@ done
 if [ "$zapret_root_present" = 1 ]; then
   for zunit in zapret2-strategy.timer zapret2-strategy.service \
                zapret2-rescan.path zapret2-rescan.service \
+               zapret2-rebind.timer zapret2-rebind.service \
                zapret-autotune.timer zapret-autotune.service \
                zapret-autotune-rescan.path zapret-autotune-rescan.service \
                zapret-routefix.service; do
@@ -183,6 +184,8 @@ if [ "$zapret_root_present" = 1 ]; then
     /etc/systemd/system/zapret2-strategy.timer \
     /etc/systemd/system/zapret2-rescan.service \
     /etc/systemd/system/zapret2-rescan.path \
+    /etc/systemd/system/zapret2-rebind.service \
+    /etc/systemd/system/zapret2-rebind.timer \
     /etc/systemd/system/zapret-autotune.service \
     /etc/systemd/system/zapret-autotune.timer \
     /etc/systemd/system/zapret-autotune-rescan.service \

@@ -20,6 +20,7 @@
 # Команды:
 #   zapret2-strategy.sh run           — подобрать/применить для текущей сети
 #   zapret2-strategy.sh rescan        — принудительно переподобрать
+#   zapret2-strategy.sh rebind        — перевязать WAN по событию сети, без перебора
 #   zapret2-strategy.sh show          — кэш сетей
 #   zapret2-strategy.sh netkey        — ключ текущей сети (без root)
 #   zapret2-strategy.sh status        — сводка текущей сети (без root)
@@ -42,6 +43,10 @@ fi
 
 CFG="${ZAPRET_CONFIG:-/opt/zapret2/config}"
 SERVICE="${ZAPRET_SERVICE:-zapret2.service}"
+# oneshot-юнит, который запускает `run` (ставится zapret2-strategy-install.sh).
+# Вызывается из rebind, когда нужен полный подбор: SIGTERM от systemd сильнее
+# эвристик отмены внутри перебора.
+STRATEGY_UNIT="${OMAVPN_STRATEGY_UNIT:-zapret2-strategy.service}"
 OPT_VAR="${ZAPRET_OPT_VAR:-NFQWS2_OPT}"
 ENABLE_VAR="${ZAPRET_ENABLE_VAR:-NFQWS2_ENABLE}"
 NFQWS="${NFQWS_BIN:-nfqws2}"
@@ -82,6 +87,20 @@ die() { echo "zapret2-strategy: $*" >&2; exit 1; }
 
 need_root() {
   [ "$(id -u)" -eq 0 ] || die "нужен root: sudo $0 ${1:-run}"
+}
+
+# Намерение «обход должен работать». В панели и CLI включение — это
+# `systemctl enable --now`, выключение — `disable --now`, поэтому автозапуск
+# юнита и есть решение человека. Свой останов при потере сети автозапуск не
+# снимает: после возврата сети обход поднимается сам, а явное выключение
+# (disable) остаётся выключением. Статические юниты (без [Install]) считаем
+# включёнными: выключать их через disable нельзя.
+zapret_should_run() {
+  systemctl is-enabled --quiet "$SERVICE" 2>/dev/null && return 0
+  case "$(systemctl is-enabled "$SERVICE" 2>/dev/null || true)" in
+    static|indirect|generated) return 0 ;;
+  esac
+  return 1
 }
 
 # --- сеть -------------------------------------------------------------------
@@ -512,8 +531,30 @@ rollback() {
 
 begin_change() {
   PENDING_ACTIVE=0
-  if systemctl is-active --quiet "$SERVICE"; then PENDING_ACTIVE=1; fi
+  # Остановленный нами юнит (нет сети, прошлый сбой) — не ручное выключение:
+  # решение человека выражено автозапуском, а не фактом is-active.
+  if systemctl is-active --quiet "$SERVICE" || zapret_should_run; then
+    PENDING_ACTIVE=1
+  fi
   PENDING_BACKUP="$(backup_config)"
+}
+
+# Стратегия этой сети из кэша: известную сеть поднимаем сразу после смены
+# интерфейса, не запуская многоминутный перебор. Сбой применения фатален для
+# вызывающего: конфиг уже другой, служба остановлена — пусть решает rollback.
+apply_cached_opt() { # $1 — ключ сети
+  local key="$1" opt="$STATE_DIR/$1.opt" merged
+  [ -f "$opt" ] || return 0          # кэш старого формата — оставляем как есть
+  merged="$(cat "$opt" 2>/dev/null || true)"
+  [ -n "$merged" ] || return 0
+  [ "$(opt_get)" = "$merged" ] && return 0
+  [ -n "${PENDING_BACKUP:-}" ] || PENDING_BACKUP="$(backup_config)" || return 1
+  if systemctl is-active --quiet "$SERVICE"; then
+    systemctl stop "$SERVICE" || return 1
+  fi
+  opt_set "$merged" || return 1
+  log "стратегия сети $key взята из кэша"
+  return 0
 }
 
 # --- сам подбор -------------------------------------------------------------
@@ -634,7 +675,11 @@ run() { # $1 = force|normal
 
   PENDING_BACKUP=""
   active_before=0
-  systemctl is-active --quiet "$SERVICE" && active_before=1
+  # Решение человека — автозапуск юнита, а не факт is-active: службу мог
+  # остановить наш же автостоп при потере сети.
+  if systemctl is-active --quiet "$SERVICE" || zapret_should_run; then
+    active_before=1
+  fi
   # failed — это не ручной off: юнит мог получить SIGTERM от прошлого перебора
   # или от собственного ExecStartPre. Такой обход после перебора возвращаем,
   # иначе он остаётся выключенным до следующего события сети (14.12.2026).
@@ -659,8 +704,15 @@ run() { # $1 = force|normal
     fi
     PENDING_BACKUP=""
   elif ! systemctl is-active --quiet "$SERVICE"; then
-    # scope уже верный, но сервис выключен вручную: ничего не запускаем.
-    log "сервис zapret выключен — работаю без запуска"
+    # scope уже верный, но служба не работает. Если юнит включён — её остановил
+    # наш автостоп при потере сети или прошлый сбой, и сеть обязана вернуть
+    # обход. Если автозапуск снят — это ручное выключение, его не отменяем.
+    if zapret_should_run; then
+      start_service && log "служба была остановлена (сеть/сбой) — поднял на $WAN" \
+        || log "служба не поднялась — дальше решит проверка кэша"
+    else
+      log "сервис zapret выключен вручную — работаю без запуска"
+    fi
   fi
   # Список доменов могли перезаписать обновлением пакета. Восстанавливаем до
   # любых проб: пустой hostlist означает «обход вроде есть, а трафика нет».
@@ -718,6 +770,108 @@ run() { # $1 = force|normal
   exit $?
 }
 
+# --- перевязка по событию сети ----------------------------------------------
+# NetworkManager шлёт up/down/dhcp4-change на каждое подключение, а default
+# route переключается через несколько секунд после «up». Полный перебор на
+# каждое событие держал обход выключенным минутами, а перевязку WAN после
+# «down» не делал никто: при отключении Ethernet Wi-Fi уже был подключён, «up»
+# для него не приходил, и zapret оставался привязан к исчезнувшему интерфейсу —
+# обход работал только на одном подключении.
+#
+# Здесь только дешёвая часть: привязка IFACE_WAN, стратегия этой сети из кэша и
+# запуск службы, если её решение — «работать». Неизвестную сеть и чужой,
+# уже идущий перебор отдаём `run`: он умеет и подбор, и rollback.
+rebind() {
+  local key known=0 scope_ok=1 want_service=0
+  need_root "rebind"
+  if zapret2_managed "$CFG"; then
+    zapret2_adopted "$CFG" || zapret2_mark "$CFG" || true
+  elif ! zapret2_adopted "$CFG"; then
+    die "конфиг zapret2 не управляется omavpn: $CFG"
+  fi
+  mkdir -p "$STATE_DIR" || die "нет $STATE_DIR"
+  exec 9>"$LOCK" || die "не открыть лок $LOCK"
+  if ! flock -n 9; then
+    # Подбор уже идёт. Если он идёт на актуальном WAN — не мешаем; если на
+    # прежнем (воткнули Ethernet, переключился WAN) — перезапускаем: SIGTERM
+    # от systemd сильнее эвристик отмены внутри перебора.
+    if zapret2_wan && zapret2_scope "$CFG" check; then
+      log "rebind: идёт подбор на $WAN — не мешаю"
+      exit 0
+    fi
+    if ! zapret2_wan; then
+      # Сети нет вовсе: идущий подбор сам остановит службу и уйдёт.
+      log "rebind: идёт подбор, физического WAN нет — не мешаю"
+      exit 0
+    fi
+    log "rebind: идёт подбор со старой привязкой — перезапускаю на текущей сети"
+    exec 9>&-
+    systemctl restart --no-block "$STRATEGY_UNIT" 2>/dev/null || true
+    exit 0
+  fi
+
+  if ! zapret2_wan; then
+    if systemctl is-active --quiet "$SERVICE"; then
+      systemctl stop "$SERVICE" || exit 1
+      log "rebind: нет физического WAN — фильтр остановлен, автозапуск не снят"
+    fi
+    exit 0
+  fi
+  NETWORK="$(network_identity)" || die "не удалось определить текущую сеть"
+  key="${NETWORK%%$'\n'*}"
+
+  # Сеть уже настраивали в этой сессии сети: в кэше есть её WAN и итог.
+  if [ "$(cache_get "$key" wan || true)" = "$WAN" ]; then known=1; fi
+  if [ "$known" = 0 ]; then
+    # NM-хук уже мог запустить подбор на «up». Пока он не взял лок (первые
+    # сотни миллисекунд), второго экземпляра не нужно.
+    if systemctl is-active --quiet "$STRATEGY_UNIT" 2>/dev/null; then
+      log "rebind: сеть $key ещё не настроена, подбор уже идёт — не мешаю"
+      exit 0
+    fi
+    log "rebind: сеть $key ещё не настроена — запускаю подбор"
+    exec 9>&-
+    systemctl restart --no-block "$STRATEGY_UNIT" 2>/dev/null || true
+    exit 0
+  fi
+
+  if systemctl is-active --quiet "$SERVICE" || zapret_should_run; then
+    want_service=1
+  fi
+
+  PENDING_BACKUP=""
+  PENDING_ACTIVE="$want_service"
+  trap rollback EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  zapret2_scope "$CFG" check || scope_ok=0
+  if [ "$scope_ok" = 0 ]; then
+    begin_change
+    systemctl stop "$SERVICE" || exit 1
+    zapret2_scope "$CFG" update || die "не удалось применить WAN"
+    log "rebind: привязка WAN обновлена на $WAN ($key)"
+  fi
+
+  if [ "$(cache_get "$key" status || true)" = "ok" ]; then
+    if ! apply_cached_opt "$key"; then
+      log "rebind: стратегию сети $key применить не удалось"
+      exit 1                       # rollback вернёт конфиг и поднимет службу
+    fi
+  fi
+
+  if [ "$want_service" = 1 ] && ! systemctl is-active --quiet "$SERVICE"; then
+    if start_service; then
+      log "rebind: служба поднята на $WAN ($key)"
+    else
+      log "rebind: служба не поднялась на $WAN ($key)"
+      exit 1
+    fi
+  fi
+  PENDING_BACKUP=""
+  exit 0
+}
+
 case "${1:-run}" in
   -h|--help)
     sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
@@ -727,6 +881,9 @@ case "${1:-run}" in
     ;;
   rescan|force)
     run force
+    ;;
+  rebind)
+    rebind
     ;;
   show)
     for f in "$STATE_DIR"/*.conf; do

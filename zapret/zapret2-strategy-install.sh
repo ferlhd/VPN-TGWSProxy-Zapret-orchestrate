@@ -81,6 +81,7 @@ fi
 for dst in "$BIN" "$BIN-env.sh" "$BIN-wan.sh" \
   "$UNIT_DIR/zapret2-strategy.service" "$UNIT_DIR/zapret2-strategy.timer" \
   "$UNIT_DIR/zapret2-rescan.service" "$UNIT_DIR/zapret2-rescan.path" \
+  "$UNIT_DIR/zapret2-rebind.service" "$UNIT_DIR/zapret2-rebind.timer" \
   "$UNIT_DIR/zapret2.service.d/90-omavpn-wan.conf" \
   "$NM_DIR/90-zapret2-strategy"; do
   # Симлинк не трогаем никогда: за ним может быть чужой файл.
@@ -249,20 +250,53 @@ EOF
 fi
 
 say "NM dispatcher: $NM_DIR/90-zapret2-strategy"
+write_file "$UNIT_DIR/zapret2-rebind.service" 644 <<'EOF'
+# Managed by omavpn zapret2
+[Unit]
+Description=Rebind zapret2 DPI filter to the current network
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/zapret2-strategy rebind
+# Неизвестную сеть rebind отдаёт `run` через zapret2-strategy.service, но сам
+# он только перевязывает WAN — минуты ему не нужны. Запас на медленный NM.
+TimeoutStartSec=120
+KillMode=control-group
+EOF
+
+# Таймер — антидребезг сетевых событий. NetworkManager присылает пачку
+# (up, dhcp4-change, down) на одно подключение, а default route переключается
+# через несколько секунд после «up» (20.12: up в 20:15:04, policy на Ethernet
+# в 20:15:09). Каждое событие перезапускает таймер, поэтому перевязка одна и
+# на устоявшейся сети.
+write_file "$UNIT_DIR/zapret2-rebind.timer" 644 <<'EOF'
+# Managed by omavpn zapret2
+[Unit]
+Description=Debounce zapret2 rebind after a NetworkManager event
+
+[Timer]
+OnActiveSec=6s
+AccuracySec=1s
+Unit=zapret2-rebind.service
+EOF
+
 write_file "$NM_DIR/90-zapret2-strategy" 755 <<'EOF'
 #!/bin/sh
 # Managed by omavpn zapret2
 #
-# Одно и то же «up» приходит от NetworkManager пачками (переподключение Wi-Fi,
-# DHCP, смена адреса). Полный перебор на каждое событие держал обход
-# выключенным по 10–20 минут и нередко оставлял его выключенным — на этом сгорел
-# день 14.12.2026. Поэтому: «up» того же интерфейса в пределах двух минут, а
-# также «up» во время уже идущего перебора перебор не запускают; «down» и смена
-# адреса только перевязывают WAN, без сканирования.
+# Любое событие физического интерфейса — повод перевязать фильтр: default route
+# мог уйти на другой интерфейс (Wi-Fi ↔ Ethernet, кабель выдернули, подняли
+# док). Решение принимает не хук, а zapret2-rebind: он сам смотрит текущий
+# default route, поэтому «up» нового интерфейса до переключения маршрута и
+# «down» старого без «up» для уже подключённого обрабатываются одинаково.
+#
+# Пачка событий одного подключения гасится таймером (zapret2-rebind.timer):
+# перезапуск таймера сдвигает срок, перевязка выполняется один раз.
 mark=/run/omavpn-zapret2.dispatcher
 now="$(date +%s)"
 # Провалившаяся попытка сна (apple-dcp -16 при подключённом доке) не должна
-# запускать перебор: NetworkManager в это время снимает и поднимает сеть, но
+# запускать перевязку: NetworkManager в это время снимает и поднимает сеть, но
 # это не пробуждение. 14.12.2026 такие события за 4.5 часа дали 401 «сон» и
 # 772 перезапуска стратегии, каждый — с SIGTERM идущему перебору.
 if [ -e /run/omavpn-sleep.pre ]; then exit 0; fi
@@ -273,28 +307,29 @@ if [ -e /run/omavpn-sleep.failed ]; then
     exit 0
   fi
 fi
-if [ "${2:-}" = up ]; then
-  /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
-  if systemctl is-active --quiet zapret2-strategy.service; then exit 0; fi
-  last_iface=""; last_at=0
-  [ -r "$mark" ] && read -r last_iface last_at <"$mark" 2>/dev/null
-  case "$last_at" in ''|*[!0-9]*) last_at=0 ;; esac
-  if [ "$last_iface" = "${1:-}" ] && [ $((now - last_at)) -lt 120 ]; then
-    exit 0
-  fi
-  printf '%s %s\n' "${1:-}" "$now" >"$mark" 2>/dev/null || true
-  # restart, а не start: start для активного юнита — no-op, и новый WAN остался
-  # бы без подбора до таймера.
-  systemctl restart --no-block zapret2-strategy.service
-  exit 0
-fi
 case "${2:-}" in
-  down|dhcp4-change|dhcp6-change)
-    # Перебор без сети бессмысленен: blockcheck упадёт, а сервис останется
-    # выключенным. Перевязываем только WAN; подбор сделает следующий «up».
-    /usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0 ;;
+  up|down|dhcp4-change|dhcp6-change) ;;
   *) exit 0 ;;
 esac
+/usr/local/bin/zapret2-strategy physical "${1:-}" || exit 0
+systemctl restart --no-block zapret2-rebind.timer 2>/dev/null || true
+# Полный перебор — только на «up» и не чаще раза в 2 минуты на тот же
+# интерфейс: перебор занимает минуты, и пачка «up» держала обход выключенным
+# (14.12.2026). «down» и смена адреса перебор не запускают — сети может не быть;
+# привязку к новому WAN в этом случае сделает rebind.
+[ "${2:-}" = up ] || exit 0
+if systemctl is-active --quiet zapret2-strategy.service; then exit 0; fi
+last_iface=""; last_at=0
+[ -r "$mark" ] && read -r last_iface last_at <"$mark" 2>/dev/null
+case "$last_at" in ''|*[!0-9]*) last_at=0 ;; esac
+if [ "$last_iface" = "${1:-}" ] && [ $((now - last_at)) -lt 120 ]; then
+  exit 0
+fi
+printf '%s %s\n' "${1:-}" "$now" >"$mark" 2>/dev/null || true
+# restart, а не start: start для активного юнита — no-op, и новый WAN остался
+# бы без подбора до таймера.
+systemctl restart --no-block zapret2-strategy.service
+exit 0
 EOF
 
 systemctl daemon-reload
