@@ -188,7 +188,8 @@ def _fake_tools(tmp_path: Path, dev: str, ssid: str, mac: str, *,
     (bindir / "ip").write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        f'  "-{family} -o route show default") echo "{route}";;\n'
+        f'  "-{family} -o route show default"|"-{family} route show table all") echo "{route}";;\n'
+        '  "rule show") echo "32766:	from all lookup main";;\n'
         f'  "-{family} -o addr show dev {dev} scope global up") echo "2: {dev} {address} scope global";;\n'
         f'  "-{family} neigh show {gateway} dev {dev}") echo "{gateway} dev {dev} lladdr {mac} REACHABLE";;\n'
         "  *) exit 1 ;;\n"
@@ -396,9 +397,10 @@ def test_changed_wan_does_not_leave_service_down(tmp_path: Path):
     (bindir / "ip").write_text(
         "#!/bin/sh\n"
         'case "$*" in\n'
-        '  "-4 -o route show default")\n'
+        '  "-4 -o route show default"|"-4 route show table all")\n'
         f'    if [ -f "{switched}" ]; then echo "default via 192.0.2.1 dev wlan0 proto static";\n'
         '    else echo "default via 192.0.2.1 dev eth0 proto static"; fi ;;\n'
+        '  "rule show") echo "32766:	from all lookup main" ;;\n'
         '  "-4 -o addr show dev eth0 scope global up") echo "2: eth0 192.0.2.2/24 scope global" ;;\n'
         '  "-4 -o addr show dev wlan0 scope global up") echo "3: wlan0 192.0.2.3/24 scope global" ;;\n'
         '  "-4 neigh show 192.0.2.1 dev eth0") echo "192.0.2.1 dev eth0 lladdr 11:22:33:44:55:66 REACHABLE" ;;\n'
@@ -791,7 +793,7 @@ def test_run_with_correct_scope_leaves_disabled_service_off(tmp_path: Path):
     done = _run("rescan", env=env)
 
     assert done.returncode == 0, done.stdout + done.stderr
-    assert "сервис zapret выключен — работаю без запуска" in done.stdout
+    assert "сервис zapret выключен вручную — работаю без запуска" in done.stdout
     assert "сервис был выключен до перебора" in done.stdout
     assert _starts(calls) == []
     assert "status=ok" in (state / f"{_KEY}.conf").read_text()

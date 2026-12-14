@@ -21,7 +21,7 @@ BASH = shutil.which("bash")
 
 pytestmark = pytest.mark.skipif(BASH is None, reason="bash недоступен")
 
-ZAPRET2_MANAGED = '# Managed by omavpn zapret2\nIFACE_WAN="ztest0"\n'
+ZAPRET2_MANAGED = '# Managed by omavpn zapret2\nIFACE_WAN="eth9"\n'
 ZAPRET2_DEFAULT = 'IFACE_WAN=""\nNFQWS2_OPT="--filter-tcp=443"\n'
 LEGACY_CONFIG = 'IFACE_WAN="eth0"\nNFQWS_OPT="--dpi-desync=fake"\n'
 

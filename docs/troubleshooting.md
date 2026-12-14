@@ -71,7 +71,9 @@ pgrep -a nfqws                 # nfqws должен быть запущен
 grep -m1 NFQWS_OPT /opt/zapret/config
 ```
 
-- Убедись, что `MODE_FILTER=hostlist` и `IFACE_WAN` — твой реальный интерфейс.
+- Убедись, что `MODE_FILTER=hostlist` и `IFACE_WAN` — твой реальный интерфейс
+  (после смены Wi-Fi ↔ Ethernet его перевязывает
+  `sudo zapret2-strategy rebind`, см. `docs/zapret.md`).
 - Списки доменов: `/opt/zapret/ipset/list-google.txt` и
   `zapret-hosts-user.txt` (скрипт `zapret-hostlist.sh`).
 - Серверы VPN должны быть в `/opt/zapret/ipset/zapret-ip-exclude.txt` (иначе
@@ -82,12 +84,18 @@ grep -m1 NFQWS_OPT /opt/zapret/config
 - Если `blockcheck` не находит ничего — в этой сети обход zapret невозможен,
   правильный режим `vpn`.
 
-Ручное выключение обхода не отменяется: если `zapret2.service` остановлен
-(`systemctl stop zapret2` или действие `zapret.stop` из панели), таймер
-`zapret2-strategy.timer` и автоподбор больше его не поднимают. Сервис был
-выключен до прогона — новая стратегия и привязка WAN сохраняются (в конфиг и
+Ручное выключение обхода не отменяется: выключение из панели
+(`zapret.stop`) снимает автозапуск юнита (`systemctl disable --now`), и
+таймер `zapret2-strategy.timer`, перевязка WAN и автоподбор больше его не
+поднимают. Новые стратегия и привязка WAN при этом сохраняются (в конфиг и
 кэш), но запуска нет. Вернуть обход можно только явно: `zapret.start` /
-`sudo systemctl start zapret2`.
+`sudo systemctl enable --now zapret2`.
+
+Обратное тоже верно: если обход пропал вместе с сетью (нет WAN), служба
+останавливается, но автозапуск остаётся — после возврата сети обход
+поднимается сам. Простой `systemctl stop zapret2` автозапуск не снимает:
+следующее сетевое событие вернёт обход. Чтобы выключить надолго — через
+панель или `systemctl disable --now zapret2`.
 
 `zapret.start` из панели (и `omavpn zapret start`) теперь включает и автозапуск
 (`systemctl enable --now`), поэтому после перезагрузки обход возвращается сам.

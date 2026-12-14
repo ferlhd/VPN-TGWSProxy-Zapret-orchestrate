@@ -267,6 +267,38 @@ systemctl show -p KillMode zapret-autotune.service zapret-autotune-rescan.servic
 `connectivity-change`. Старый хук `90-zapret-autotune` (стратегии zapret1)
 установщик переименовывает в `.disabled`.
 
+### Смена сети: Wi-Fi ↔ Ethernet, отключения, переподключения
+
+`IFACE_WAN` в `/opt/zapret2/config` — один физический интерфейс. Если default
+route уходит на другой интерфейс, а конфиг остаётся на прежнем, обход DPI
+продолжает работать только на старом подключении: YouTube и Discord открываются
+по Wi-Fi и ломаются на Ethernet (и наоборот). Поэтому на каждое сетевое событие
+NetworkManager (`up`, `down`, `dhcp4-change`, `dhcp6-change`) ставится
+`zapret2-rebind.timer` (6 с), а он запускает `zapret2-strategy rebind`:
+
+1. смотрит **текущий** default route сам (хук не решает, какой интерфейс
+   главный: «up» приходит раньше, чем NetworkManager переключает маршрут);
+2. без физической сети останавливает `zapret2.service`, но **не снимает
+   автозапуск** — после возврата сети обход поднимается сам, а ручное
+   выключение (`zapret.stop`, то есть `disable --now`) остаётся выключением;
+3. для известной сети берёт готовую стратегию из кэша (`<ключ>.opt`) и
+   перезапускает службу — без многоминутного перебора;
+4. для неизвестной сети (или если идёт перебор со старой привязкой) запускает
+   полный подбор `zapret2-strategy.service`.
+
+Таймер — это и антидребезг: пачка событий одного подключения перезапускает его
+срок, поэтому перевязка одна и на устоявшейся сети. Полный перебор по-прежнему
+запускается только на `up` и не чаще раза в две минуты на тот же интерфейс.
+
+Проверить вручную:
+
+```bash
+sudo zapret2-strategy rebind          # перевязать WAN сейчас
+journalctl -u zapret2-rebind.service -n 20
+grep '^IFACE_WAN' /opt/zapret2/config # текущая привязка
+sudo zapret2-strategy status          # WAN, сеть, итог кэша
+```
+
 ```bash
 sudo zapret2-strategy run|rescan
 sudo zapret2-strategy show

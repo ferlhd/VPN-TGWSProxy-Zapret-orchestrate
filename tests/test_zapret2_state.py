@@ -29,7 +29,7 @@ ZAPRET2_DEFAULT = 'IFACE_WAN=""\nNFQWS2_OPT="--filter-tcp=443"\n'
 # интерфейс в тестах не существует, а `zapret2_physical` без него не работает.
 BASH_ENV = """function [ {
   if [[ "$1" == -e && "$2" == /sys/class/net/*/device ]]; then
-    [[ "$2" == "/sys/class/net/ztest0/device" ]]
+    [[ "$2" == "/sys/class/net/eth9/device" ]]
   else
     builtin [ "$@"
   fi
@@ -38,11 +38,15 @@ BASH_ENV = """function [ {
 
 IP_STUB = r"""#!/bin/sh
 case "$*" in
-  "-4 -o route show default")
-    [ -f "$WAN_OK" ] && echo "default via 192.0.2.1 dev ztest0 proto static"
+  "-4 -o route show default"|"-4 route show table all")
+    [ -f "$WAN_OK" ] && echo "default via 192.0.2.1 dev eth9 proto static"
     ;;
-  "-4 -o addr show dev ztest0 scope global up")
-    echo "2: ztest0 inet 192.0.2.2/24 scope global"
+  "-4 rule show")
+    echo "0:	from all lookup local"
+    echo "32766:	from all lookup main"
+    ;;
+  "-4 -o addr show dev eth9 scope global up")
+    echo "2: eth9 inet 192.0.2.2/24 scope global"
     ;;
   *) exit 1 ;;
 esac
@@ -122,8 +126,8 @@ echo "setup $*" >> "$STUB_LOG"
 if [ -f "$SETUP_FAIL" ]; then echo "adopt failed" >&2; exit 1; fi
 cat > "$ZAPRET2_CFG" <<'EOF'
 # Managed by omavpn zapret2
-IFACE_WAN="ztest0"
-IFACE_WAN6="ztest0"
+IFACE_WAN="eth9"
+IFACE_WAN6="eth9"
 MODE_FILTER=hostlist
 DISABLE_IPV4=0
 DISABLE_IPV6=1

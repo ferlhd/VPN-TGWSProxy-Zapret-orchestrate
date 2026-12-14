@@ -1,9 +1,13 @@
+#!/usr/bin/env bash
 # Shared by the managed zapret2 setup and strategy runner.
 ZAPRET2_MANAGED='# Managed by omavpn zapret2'
 # Признак «конфиг наш» живёт вне пакетных файлов: `pacman -Syu` перезаписывает
 # /opt/zapret2/config вместе с меткой в нём. Файл в /etc принадлежит нам и
 # переживает обновление; путь переопределяется для тестов.
 ZAPRET2_STATE_DIR="${ZAPRET2_STATE_DIR:-/etc/omavpn}"
+# Каталог sysfs с сетевыми устройствами. Переопределяется только в тестах:
+# иначе физический WAN не проверить без настоящих интерфейсов.
+ZAPRET2_SYSFS="${ZAPRET2_SYSFS:-/sys/class/net}"
 
 zapret2_marker_file() {
   printf '%s/zapret2.managed' "$ZAPRET2_STATE_DIR"
@@ -67,24 +71,76 @@ zapret2_adopted() { # $1 — путь к конфигу
   grep -Fxq "config=$cfg" "$(zapret2_marker_file)" 2>/dev/null
 }
 
-zapret2_physical() {
-  [[ "${1:-}" =~ ^[[:alnum:]_.-]{1,15}$ ]] &&
-    [ -e "/sys/class/net/$1/device" ]
+zapret2_physical() { # $1 — имя интерфейса
+  local dev="${1:-}"
+  # Имя проверяем до подстановки в путь: «../» и пробелы недопустимы.
+  [[ "$dev" =~ ^[[:alnum:]_.-]{1,15}$ ]] || return 1
+  # Свой TUN, loopback, контейнерные и туннельные устройства выходом в интернет
+  # не бывают. Список тот же, что у omavpn-net-rebuild: иначе подбор и
+  # пересборка TUN понимали бы «физический WAN» по-разному.
+  case "$dev" in
+    lo|docker*|veth*|virbr*|br-*|cni*|flannel*|podman*|lxc*|vnet*|vmnet*|tun*|tap*|wg*|zt*|tailscale*|omavpn*)
+      return 1 ;;
+  esac
+  # Обычный сетевой адаптер: у него есть каталог device.
+  [ -e "$ZAPRET2_SYSFS/$dev/device" ] && return 0
+  # Мост, bond и VLAN на реальном адаптере (док, Hyper-V-подобная схема, VLAN
+  # у провайдера) — тоже настоящий выход, но каталога device у них нет.
+  [ -d "$ZAPRET2_SYSFS/$dev/bridge" ] && return 0
+  [ -d "$ZAPRET2_SYSFS/$dev/bonding" ] && return 0
+  compgen -G "$ZAPRET2_SYSFS/$dev/lower_*" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# Строки default route → "dev via table", без linkdown.
+# Порядок — по метрике, а не по порядку FIB: при двух поднятых линках (Wi-Fi и
+# Ethernet в одной подсети) `ip route show` может перечислить не тот, через
+# который ядро реально отправляет трафик.
+zapret2_default_rows() { # family
+  ip "-$1" route show table all 2>/dev/null | awk '$1=="default" {
+    d=v=""; t="254"; m=0;
+    for (i=1; i<NF; i++) {
+      if ($i=="dev") d=$(i+1);
+      if ($i=="via") v=$(i+1);
+      if ($i=="table") t=$(i+1);
+      if ($i=="metric") m=$(i+1);
+    }
+    if (d!="" && $0 !~ / linkdown( |$)/) print m, d, (v=="" ? "-" : v), t
+  }' | sort -n -k1,1 -s | cut -d' ' -f2-
+}
+
+# Таблицы, на которые действительно ссылается RPDB: default-маршрут в
+# произвольной таблице без правила — мусор, а не выход в сеть.
+zapret2_used_tables() {
+  printf ' 254 main '
+  ip rule show 2>/dev/null | sed -n 's/.*lookup \([0-9][0-9]*\).*/\1/p' | tr '\n' ' '
+  printf ' '
 }
 
 zapret2_default() { # family, optional requested interface
-  local dev via
-  while read -r dev via; do
-    zapret2_physical "$dev" || continue
-    [ -z "${2:-}" ] || [ "$dev" = "$2" ] || continue
-    ip "-$1" -o addr show dev "$dev" scope global up 2>/dev/null |
-      awk '!/ tentative | dadfailed / && NF {ok=1} END {exit !ok}' || continue
-    printf '%s %s\n' "$dev" "$via"
-    return 0
-  done < <(ip "-$1" -o route show default 2>/dev/null | awk '$1=="default" {
-    d=v=""; for(i=1;i<NF;i++) {if($i=="dev") d=$(i+1); if($i=="via") v=$(i+1)}
-    if(d!="" && $0 !~ / linkdown( |$)/) print d, v
-  }')
+  local dev via table used
+  used="$(zapret2_used_tables)"
+  # Сначала main-таблица и IPv6: это обычный путь NetworkManager. Только
+  # потом policy-таблицы (NM ipv4.route-table, VPN) — они нужны, когда в main
+  # маршрута по умолчанию нет вовсе.
+  local -a passes=(main policy) pass
+  for pass in "${passes[@]}"; do
+    while read -r dev via table; do
+      if [ "$pass" = main ]; then
+        [ "$table" = 254 ] || [ "$table" = main ] || continue
+      else
+        [ "$table" != 254 ] && [ "$table" != main ] || continue
+        [[ "$used" == *" $table "* ]] || continue
+      fi
+      zapret2_physical "$dev" || continue
+      [ -z "${2:-}" ] || [ "$dev" = "$2" ] || continue
+      ip "-$1" -o addr show dev "$dev" scope global up 2>/dev/null |
+        awk '!/ tentative | dadfailed / && NF {ok=1} END {exit !ok}' || continue
+      [ "$via" = "-" ] && via=""
+      printf '%s %s\n' "$dev" "$via"
+      return 0
+    done < <(zapret2_default_rows "$1")
+  done
   return 1
 }
 

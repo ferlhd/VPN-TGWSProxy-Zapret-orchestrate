@@ -124,6 +124,24 @@ route_dev_table() {
   [ -n "$dev" ] && printf '%s %s' "$dev" "$table"
 }
 
+# Маршруты по умолчанию в порядке приоритета ядра — по возрастанию метрики.
+# `ip route show` перечисляет их в порядке FIB, а не по приоритету: при двух
+# поднятых линках (Wi-Fi и Ethernet в одной подсети) первым в выводе мог
+# оказаться не тот, через который реально идёт трафик. WAN обязан совпадать с
+# выбором ядра, иначе и пересборка TUN, и привязка zapret уходят на чужой линк.
+default_route_lines() { # family: 4|6
+  local out
+  if [ "${1:-4}" = 6 ]; then
+    out=$(ip -6 route show default 2>/dev/null) || out=""
+  else
+    out=$(ip route show default 2>/dev/null) || out=""
+  fi
+  [ -n "$out" ] || return 0
+  printf '%s\n' "$out" | awk 'NF {
+    m=0; for (i=1;i<NF;i++) if ($i=="metric") m=$(i+1); print m"\t"$0
+  }' | sort -n -k1,1 -s | cut -f2-
+}
+
 # Физический WAN: IPv4 main, IPv6, затем policy-таблицы, на которые ссылается
 # RPDB. Маршрут через собственный omavpn0/lo/Docker/veth и linkdown — не WAN.
 default_wan() {
@@ -134,14 +152,14 @@ default_wan() {
       printf '%s' "$dev"
       return 0
     fi
-  done < <(ip route show default 2>/dev/null)
+  done < <(default_route_lines 4)
   while IFS= read -r line; do
     read -r dev table <<<"$(route_dev_table "$line")"
     if [ -n "$dev" ] && dev_ok "$dev"; then
       printf '%s' "$dev"
       return 0
     fi
-  done < <(ip -6 route show default 2>/dev/null)
+  done < <(default_route_lines 6)
   used=" $(ip rule show 2>/dev/null | sed -n 's/.*lookup \([0-9][0-9]*\).*/\1/p' | tr '\n' ' ') "
   while IFS= read -r line; do
     case "$line" in default*) ;; *) continue ;; esac
